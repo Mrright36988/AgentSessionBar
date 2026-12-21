@@ -1,5 +1,7 @@
 # AgentSessionBar
 
+[**Download / 下载 v0.2.0 ZIP**](https://github.com/Mrright36988/AgentSessionBar/releases/download/v0.2.0/AgentSessionBar-0.2.0.zip) · [Release notes / 版本说明](https://github.com/Mrright36988/AgentSessionBar/releases/tag/v0.2.0) · macOS 14+ · Apple silicon / Intel
+
 [English](#english) · [中文](#中文) · [Build from source](#build-from-source) · [从源码构建](#从源码构建)
 
 **AgentSessionBar** (formerly agent-deck) is a macOS menu bar app for monitoring AI coding agents. One inbox shows which sessions need a reply, which just finished and which are still running across Cursor, T3 Code, Orca and desktop apps. Track daily token usage for Claude Code, OpenAI Codex, OpenCode and DeepSeek Harness.
@@ -20,23 +22,27 @@
 
 ### Install
 
-For the multi-app inbox, [**build from `main`**](#build-from-source). [Release v0.1.0](https://github.com/Mrright36988/AgentSessionBar/releases/tag/v0.1.0) is the older Cursor-only version.
+[**Download AgentSessionBar-0.2.0.zip**](https://github.com/Mrright36988/AgentSessionBar/releases/download/v0.2.0/AgentSessionBar-0.2.0.zip) for Apple silicon and Intel Macs · [v0.2.0 release notes](https://github.com/Mrright36988/AgentSessionBar/releases/tag/v0.2.0)
 
-You can copy `build/AgentSessionBar.app` to Applications. The app isn't notarized. If macOS blocks the first launch, go to System Settings → Privacy & Security and click **Open Anyway**. Allow notifications when prompted or in System Settings → Notifications → AgentSessionBar.
+1. Unzip the download. If you're updating, quit the old version first.
+2. Drag `AgentSessionBar.app` to Applications and open it.
+3. The app isn't notarized. If macOS blocks the first launch, go to System Settings → Privacy & Security and click **Open Anyway**.
 
-To start at login, add AgentSessionBar in System Settings → General → Login Items.
+Allow notifications when prompted or in System Settings → Notifications → AgentSessionBar. To start at login, add AgentSessionBar in System Settings → General → Login Items.
 
 #### Optional Claude Code and Codex hooks
 
-Hooks report prompt events and let you approve Claude Code requests in Cursor. Run the installer from the repository root. It backs up your settings first.
+Hooks report prompt events and let you approve Claude Code requests in Cursor. The bundled installer backs up your settings first.
 
 ```sh
-/usr/bin/python3 scripts/install.py install
+/usr/bin/python3 /Applications/AgentSessionBar.app/Contents/Resources/scripts/install.py install
 ```
+
+If you [built from source](#build-from-source), run `/usr/bin/python3 scripts/install.py install` from the repository root instead.
 
 Claude Code picks up the hooks immediately. In Cursor, open Codex settings → Hooks and trust each `agentsessionbar-hook` entry. Codex only runs trusted hooks.
 
-The same installer is bundled at `AgentSessionBar.app/Contents/Resources/scripts/install.py`. Use `status` to check installed hooks and Codex trust. `doctor` also checks whether the app is reachable. Run `uninstall` before deleting the app. It removes the hooks and restores your settings byte for byte if nothing else changed. After an update, run `uninstall` then `install` to refresh the hooks.
+Use `status` to check installed hooks and Codex trust. `doctor` also checks whether the app is reachable. Run `uninstall` before deleting the app. It removes the hooks and restores your settings byte for byte if nothing else changed. After an update, run `uninstall` then `install` to refresh the hooks.
 
 ### Local sources
 
@@ -126,7 +132,7 @@ swift test                                                    # DeckCore
 /usr/bin/python3 -m unittest discover -s hook -p 'test_*.py'
 /usr/bin/python3 -m unittest discover -s scripts -p 'test_*.py'
 open -g "agentsessionbar://diag/demo?windows=8"   # renders made-up sessions to ~/Library/Application Support/AgentSessionBar/demo-8.png
-scripts/release.sh 0.1.0                          # universal zip in dist/, signed ad hoc, and its sha256
+scripts/release.sh 0.2.0                          # universal zip in dist/, signed ad hoc, and its sha256
 ```
 
 Other diagnostics include `diag/status`, `diag/dump` (state counts, agents, hosts and aggregate token counts), `diag/snapshot` (a redacted layout PNG), `diag/panel` and `diag/notify`.
@@ -154,23 +160,27 @@ Start with the [compilable fifth-source example](Tests/DeckCoreTests/AgentSource
 
 ### 安装
 
-要使用跨应用收件箱，请[**从 `main` 分支构建**](#从源码构建)。[已发布的 v0.1.0](https://github.com/Mrright36988/AgentSessionBar/releases/tag/v0.1.0) 是仅支持 Cursor 的旧版。
+[**下载 AgentSessionBar-0.2.0.zip**](https://github.com/Mrright36988/AgentSessionBar/releases/download/v0.2.0/AgentSessionBar-0.2.0.zip)，适用于 Apple silicon 和 Intel Mac · [v0.2.0 版本说明](https://github.com/Mrright36988/AgentSessionBar/releases/tag/v0.2.0)
 
-构建后可把 `build/AgentSessionBar.app` 复制到“应用程序”。应用未经苹果公证，首次打开如果被系统拦下，到“系统设置 → 隐私与安全性”点**仍要打开**。按提示允许通知，没弹窗时到“系统设置 → 通知 → AgentSessionBar”开启。
+1. 解压下载的 ZIP 文件。如果是升级，请先退出旧版。
+2. 将 `AgentSessionBar.app` 拖到“应用程序”并打开。
+3. 应用未经苹果公证，首次打开如果被系统拦下，到“系统设置 → 隐私与安全性”点**仍要打开**。
 
-如需登录时自动启动，在“系统设置 → 通用 → 登录项”里添加 AgentSessionBar。
+按提示允许通知，没弹窗时到“系统设置 → 通知 → AgentSessionBar”开启。如需登录时自动启动，在“系统设置 → 通用 → 登录项”里添加 AgentSessionBar。
 
 #### 可选安装 Claude Code 和 Codex hook
 
-安装 hook 后可接收提示事件，在 Cursor 中就地审批 Claude Code 请求。在仓库根目录执行以下命令，脚本会先备份配置。
+安装 hook 后可接收提示事件，在 Cursor 中就地审批 Claude Code 请求。应用自带的安装脚本会先备份配置。
 
 ```sh
-/usr/bin/python3 scripts/install.py install
+/usr/bin/python3 /Applications/AgentSessionBar.app/Contents/Resources/scripts/install.py install
 ```
+
+[从源码构建](#从源码构建)的用户可改在仓库根目录执行 `/usr/bin/python3 scripts/install.py install`。
 
 Claude Code 装完立即生效。Codex 只执行受信任的 hook，请在 Cursor 里打开 Codex 设置 → Hooks，逐条信任 `agentsessionbar-hook`。
 
-应用内也有同一份脚本，位于 `AgentSessionBar.app/Contents/Resources/scripts/install.py`。用 `status` 检查安装情况和 Codex 信任状态，`doctor` 还会检查能否连上应用。删除应用前先运行 `uninstall` 移除 hook，若配置没有其他改动，会逐字节还原原文件。更新后先运行 `uninstall` 再运行 `install`，让 hook 和新版本一致。
+用 `status` 检查安装情况和 Codex 信任状态，`doctor` 还会检查能否连上应用。删除应用前先运行 `uninstall` 移除 hook，若配置没有其他改动，会逐字节还原原文件。更新后先运行 `uninstall` 再运行 `install`，让 hook 和新版本一致。
 
 ### 本地数据源
 
