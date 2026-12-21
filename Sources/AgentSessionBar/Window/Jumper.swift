@@ -1,7 +1,7 @@
 import AppKit
 import DeckCore
 
-/// Brings the Cursor window of a session to the front.
+/// Brings a session's host app or Cursor window to the front.
 ///
 /// Deep links land in whichever Cursor window was active last, and a session opened in the wrong window
 /// gets a second panel, and a second process once someone types there (M0). `cursor <path>` returning
@@ -11,9 +11,7 @@ import DeckCore
 @MainActor
 enum Jumper {
     enum Outcome {
-        /// The window is in front; the message names the tab to pick.
-        case windowOnly(String)
-        /// The window could not be brought to the front (at most Cursor itself was activated).
+        case activated(String)
         case unavailable(String)
     }
 
@@ -22,16 +20,39 @@ enum Jumper {
         .first { FileManager.default.isExecutableFile(atPath: $0) }
 
     static func jump(to session: Session) async -> Outcome {
-        let windows = IDELocks.load(directory: home.appendingPathComponent(".claude/ide")).filter { $0.ideName == "Cursor" }
+        if let outcome = activateApplication(session.host) { return outcome }
+        let windows = IDELocks.cursorWindows(home: home)
         guard let window = WorkspaceResolver.window(containing: session.cwd, in: windows) else {
             return .unavailable("没有找到打开「\(session.project)」的 Cursor 窗口")
         }
-        Log.write("jump \(session.tool.rawValue) \(session.id.prefix(8))")
+        Log.write("jump \(session.tool.rawValue)")
         return await raise(window, name: session.project, tab: session.displayTitle)
     }
 
+    static func jump(to island: Island, windows: [IDEWindow]) async -> Outcome {
+        if let outcome = activateApplication(island.host) { return outcome }
+        guard let window = windows.first(where: { Set($0.workspaceFolders.map { ($0 as NSString).standardizingPath }) == Set(island.folders) }) else {
+            return .unavailable("「\(island.name)」不在打开的 Cursor 窗口里")
+        }
+        return await raise(window, name: island.name)
+    }
+
+    /// Only window targets continue to the Cursor CLI. Launching an app would not restore a known session.
+    private static func activateApplication(_ host: AgentHost) -> Outcome? {
+        switch host.target {
+        case .cursorWindow: return nil
+        case .none: return .unavailable("未识别会话所在的应用")
+        case .application(let bundle):
+            guard let app = NSRunningApplication.runningApplications(withBundleIdentifier: bundle).first else {
+                return .unavailable("\(host.displayName) 未运行")
+            }
+            guard app.activate(options: []) else { return .unavailable("无法切到 \(host.displayName)") }
+            return .activated("已请求切到 \(host.displayName)，请在应用里选择会话")
+        }
+    }
+
     /// Brings `window` to the front; `tab` names the session tab to pick once it is there.
-    static func raise(_ window: IDEWindow, name: String, tab: String? = nil) async -> Outcome {
+    private static func raise(_ window: IDEWindow, name: String, tab: String? = nil) async -> Outcome {
         var workspaces: [WorkspaceFile] = []
         if window.workspaceFolders.count > 1 {
             let folders = window.workspaceFolders
@@ -53,7 +74,7 @@ enum Jumper {
             return .unavailable("cursor 命令执行失败")
         }
         Log.write("raised \(path)")
-        return .windowOnly(tab.map { "已切到「\(name)」窗口，会话是右侧的「\($0)」" } ?? "已切到「\(name)」窗口")
+        return .activated(tab.map { "已切到「\(name)」窗口，会话是右侧的「\($0)」" } ?? "已切到「\(name)」窗口")
     }
 
     private static func runCursor(_ path: String) async -> Bool {

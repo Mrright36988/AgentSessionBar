@@ -69,13 +69,21 @@ private func output(of handle: FileHandle, _ process: Process) async -> Data {
     let path = socketPath()
     let seen = Seen()
     let server = HookServer(path: path) { _, reply in
-        reply?.onDrop { seen.dropped = true }
+        guard let reply else { return }
+        reply.onDrop { seen.dropped = true }
+        seen.hadReply = true
     }
     try server.start()
     defer { server.stop() }
 
     let (process, _) = try startShim(socket: path, tool: "claude", event: "PermissionRequest", input: #"{"session_id":"s1"}"#)
-    try await Task.sleep(for: .milliseconds(600))
+    defer { if process.isRunning { process.terminate() } }
+    // A cold Python launch under Rosetta can take longer than the old fixed delay.
+    for _ in 0..<100 {
+        if await seen.hadReply { break }
+        try await Task.sleep(for: .milliseconds(50))
+    }
+    try #require(await seen.hadReply)
     process.terminate()
     for _ in 0..<40 where !(await seen.dropped) {
         try await Task.sleep(for: .milliseconds(100))

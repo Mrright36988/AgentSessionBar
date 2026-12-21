@@ -2,7 +2,7 @@ import AppKit
 import DeckCore
 import SwiftUI
 
-/// The open Cursor windows as islands on an isometric board. Every session that is not idle stands on its
+/// Cursor windows and host apps as islands on an isometric board. Every session that is not idle stands on its
 /// island as a beacon, taller the more it needs you; idle ones are dots. The board is drawn by hand in a
 /// Canvas: SwiftUI flattens nested 3D effects, so pillars standing on a tilted board have to be projected
 /// (`IsoProjection`), not rotated. The board and the names only redraw when something changes; the beacons
@@ -36,7 +36,7 @@ struct MapView: View {
                     for (tile, island) in pairs { drawName(&context, layout, tile, island, z: lift(tile.id)) }
                 }
                 if islands.isEmpty {
-                    Text("没有打开的 Cursor 窗口").font(.system(size: 12)).foregroundStyle(HUD.text3)
+                    Text("还没有会话分组").font(.system(size: 12)).foregroundStyle(HUD.text3)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
@@ -72,7 +72,7 @@ struct MapView: View {
     }
 
     static func summary(_ island: Island) -> String {
-        let parts = [(SessionState.waiting, "等你"), (.running, "在跑"), (.doneUnread, "新完成")].compactMap { state, word in
+        let parts = [(SessionState.waiting, "待处理"), (.running, "在跑"), (.doneUnread, "新完成")].compactMap { state, word in
             island.count(state) > 0 ? "\(island.count(state)) \(word)" : nil
         }
         if !parts.isEmpty { return parts.joined(separator: " · ") }

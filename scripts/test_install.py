@@ -79,6 +79,28 @@ class InstallTest(unittest.TestCase):
             self.assertTrue(filecmp.cmp(path, path + ".orig", shallow=False), path)
         self.assertFalse(os.path.exists(self.paths.shim_dst))
 
+    def test_uninstall_restores_absent_and_explicitly_empty_hooks_byte_for_byte(self):
+        originals = [(self.paths.claude_settings, b'{"existing":true}'),
+                     (self.paths.codex_hooks, b'{"hooks":{},"existing":true}\n')]
+        for path, original in originals:
+            with open(path, "wb") as f:
+                f.write(original)
+        self.quiet(install.install)
+        self.quiet(install.uninstall)
+        for path, original in originals:
+            with open(path, "rb") as f:
+                self.assertEqual(f.read(), original)
+
+    def test_uninstall_keeps_new_edits_when_install_created_the_hooks_key(self):
+        path = self.paths.claude_settings
+        install.save(path, {"existing": True})
+        self.quiet(install.install)
+        edited = install.load(path)
+        edited["added"] = "user edit"
+        install.save(path, edited)
+        self.quiet(install.uninstall)
+        self.assertEqual(install.load(path), {"existing": True, "added": "user edit"})
+
     def test_uninstall_keeps_edits_made_after_install(self):
         self.quiet(install.install)
         claude = install.load(self.paths.claude_settings)

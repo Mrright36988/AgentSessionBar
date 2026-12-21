@@ -33,6 +33,10 @@ public enum IDELocks {
     public static func load(directory: URL) -> [IDEWindow] {
         jsonFiles(in: directory, withExtension: "lock").compactMap(parse)
     }
+
+    public static func cursorWindows(home: URL) -> [IDEWindow] {
+        load(directory: home.appendingPathComponent(".claude/ide")).filter { $0.ideName == AgentHost.cursor.displayName }
+    }
 }
 
 /// A live Claude Code process from the session registry (`~/.claude/sessions/<pid>.json`).
@@ -64,7 +68,30 @@ public enum ClaudeRegistry {
     }
 
     public static func load(directory: URL) -> [ClaudeSession] {
-        jsonFiles(in: directory, withExtension: "json").compactMap(parse)
+        snapshot(directory: directory).sessions
+    }
+
+    /// A missing or unreadable registry is not evidence that a process exited.
+    static func snapshot(directory: URL) -> (sessions: [ClaudeSession], complete: Bool) {
+        guard let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else {
+            return ([], false)
+        }
+        var sessions: [ClaudeSession] = []
+        var complete = true
+        for file in files where file.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: file), let session = parse(data) else { complete = false; continue }
+            sessions.append(session)
+        }
+        return (sessions, complete)
+    }
+
+    /// Recheck a control request against current disk evidence, including before the first scan.
+    public static func confirmsCursorHook(id: String, home: URL) -> Bool {
+        let windows = IDELocks.cursorWindows(home: home)
+        guard !windows.isEmpty,
+              let live = liveIDESessions(load(directory: home.appendingPathComponent(".claude/sessions")))
+                .first(where: { $0.sessionId == id }) else { return false }
+        return AgentHost.confirmsCursor(.claude, id: id, cwd: live.cwd, windows: windows, hosts: HostIndex.load(home: home))
     }
 
     /// The live sessions running in an IDE. A `claude -p` that a session starts itself (a script run from a Bash
@@ -101,41 +128,53 @@ public enum ClaudeRegistry {
     }
 }
 
-/// The first line of a Codex rollout file (`~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl`).
+/// The first line of a Codex rollout file (`sessions/YYYY/MM/DD/rollout-*.jsonl`).
 public struct CodexThread: Sendable, Equatable {
     public let id: String
     public let cwd: String
     public let originator: String
     public let file: URL
     public let isSubagent: Bool
+    public let host: AgentHost?
 
-    public var isFromIDE: Bool { originator == "codex_vscode" && !isSubagent }
+    public var isFromIDE: Bool { host != nil }
+
+    public func interactiveHost(in hosts: HostIndex) -> AgentHost? {
+        guard let host, !hosts.excludes(.codex, id: id) else { return nil }
+        return hosts.host(for: .codex, id: id) ?? host
+    }
 }
 
 public enum CodexRollouts {
     public static func parseMeta(firstLine: Data, file: URL) -> CodexThread? {
-        guard let object = try? JSONSerialization.jsonObject(with: firstLine) as? [String: Any],
+        guard let object = try? JSONSerialization.jsonObject(with: firstLine) as? [String: Any], object["type"] as? String == "session_meta",
               let payload = object["payload"] as? [String: Any],
-              let id = payload["id"] as? String,
+              let id = payload["id"] as? String, !id.isEmpty,
               let cwd = payload["cwd"] as? String else { return nil }
-        let subagent = (payload["source"] as? [String: Any])?["subagent"]
-        let isSubagent = (subagent != nil && !(subagent is NSNull)) || payload["source"] as? String == "subagent"
-        return CodexThread(id: id, cwd: cwd, originator: payload["originator"] as? String ?? "", file: file, isSubagent: isSubagent)
+        let originator = payload["originator"] as? String ?? ""
+        let source = payload["source"], threadSource = payload["thread_source"]
+        let subagent = (source as? [String: Any])?["subagent"]
+        let isSubagent = (subagent != nil && !(subagent is NSNull)) || source as? String == "subagent"
+            || threadSource as? String == "subagent"
+        // Older extension logs omit these fields. When supplied, both must describe an interactive user.
+        let interactive = (source == nil || source as? String == "vscode")
+            && (threadSource == nil || threadSource as? String == "user")
+        return CodexThread(id: id, cwd: cwd, originator: originator, file: file, isSubagent: isSubagent,
+                           host: interactive ? AgentHost.codex(originator: originator) : nil)
     }
 
     /// Threads whose rollout file changed within `window`, newest first.
     public static func recent(sessionsRoot: URL, within window: TimeInterval, now: Date = Date()) -> [CodexThread] {
-        let keys: [URLResourceKey] = [.contentModificationDateKey]
-        guard let walker = FileManager.default.enumerator(at: sessionsRoot, includingPropertiesForKeys: keys) else { return [] }
+        recentFiles(sessionsRoot: sessionsRoot, within: window, now: now).sorted { $0.modified > $1.modified }.map(\.thread)
+    }
+
+    static func recentFiles(sessionsRoot: URL, within window: TimeInterval, now: Date) -> [(modified: Date, thread: CodexThread)] {
         var found: [(Date, CodexThread)] = []
-        for case let url as URL in walker where url.pathExtension == "jsonl" {
-            guard let modified = try? url.resourceValues(forKeys: Set(keys)).contentModificationDate,
-                  now.timeIntervalSince(modified) <= window,
-                  let line = firstLine(of: url),
-                  let thread = parseMeta(firstLine: line, file: url) else { continue }
+        CodexHomes.forEachLog(in: sessionsRoot, since: now.addingTimeInterval(-window)) { url, modified in
+            guard let line = firstLine(of: url), let thread = parseMeta(firstLine: line, file: url) else { return }
             found.append((modified, thread))
         }
-        return found.sorted { $0.0 > $1.0 }.map(\.1)
+        return found
     }
 
     public static func firstLine(of url: URL) -> Data? {
@@ -153,19 +192,25 @@ public enum CodexRollouts {
     }
 
     public static func latestActivity(in file: URL) -> (running: Bool, at: Date)? {
+        guard let first = firstLine(of: file),
+              let meta = try? JSONDecoder().decode(ActivityEvent.self, from: first), meta.type == "session_meta",
+              let owner = meta.payload.id, !owner.isEmpty else { return nil }
+        return latestActivity(in: file, owner: owner).map { ($0.running, $0.at) }
+    }
+
+    typealias Activity = (running: Bool, at: Date, resultPreview: String?, turnStartedAt: Date?)
+
+    static func latestActivity(in file: URL, owner: String) -> Activity? {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
-        guard let first = firstLine(of: file),
-              let meta = try? decoder.decode(ActivityEvent.self, from: first), meta.type == "session_meta",
-              let owner = meta.payload.id, !owner.isEmpty,
-              let handle = try? FileHandle(forReadingFrom: file) else { return nil }
-        defer { try? handle.close() }
         let fractional = ISO8601DateFormatter()
         fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let standard = ISO8601DateFormatter()
         var copiedHistory = false
         var currentTurn: String?
-        var latest: (running: Bool, at: Date)?
+        var latest: Activity?
 
         func consume(_ line: Data) {
             guard let event = try? decoder.decode(ActivityEvent.self, from: line) else { return }
@@ -183,12 +228,15 @@ public enum CodexRollouts {
                   let turn = payload.turnId, !turn.isEmpty, let timestamp = event.timestamp,
                   let at = fractional.date(from: timestamp) ?? standard.date(from: timestamp) else { return }
             if payload.type == "task_started" {
+                guard currentTurn != turn else { return }
                 currentTurn = turn
-                latest = (true, at)
+                latest = (true, at, nil, at)
             } else if ["task_complete", "turn_aborted", "task_aborted"].contains(payload.type),
                       currentTurn == nil || currentTurn == turn {
+                if let start = latest?.turnStartedAt, at < start { return }
                 currentTurn = turn
-                latest = (false, at)
+                let preview = payload.type == "task_complete" ? SessionObservation.preview(payload.lastAgentMessage?.string) : nil
+                latest = (false, at, preview, latest?.turnStartedAt)
             }
         }
 
@@ -213,6 +261,7 @@ private struct ActivityEvent: Decodable {
         let type: String?
         let threadId: String?
         let turnId: String?
+        let lastAgentMessage: JSONValue?
     }
     let type: String
     let timestamp: String?

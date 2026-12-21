@@ -1,59 +1,22 @@
 import Foundation
 
-public struct CodexTokenUsage: Sendable, Equatable {
-    public var inputTokens: Int
-    public var cachedInputTokens: Int
-    public var outputTokens: Int
-    public var responseCount: Int
-    public var isPartial: Bool
-    public var totalTokens: Int { inputTokens + outputTokens }
-
-    public init(inputTokens: Int = 0, cachedInputTokens: Int = 0, outputTokens: Int = 0,
-                responseCount: Int = 0, isPartial: Bool = false) {
-        self.inputTokens = inputTokens
-        self.cachedInputTokens = cachedInputTokens
-        self.outputTokens = outputTokens
-        self.responseCount = responseCount
-        self.isPartial = isPartial
-    }
-}
+public typealias CodexTokenUsage = DailyTokens
 
 public enum CodexTokenUsageReader {
-    public static func today(codexHome: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex"),
+    public static func today(codexHome: URL, now: Date = Date(), calendar: Calendar = .current) -> CodexTokenUsage {
+        today(codexHomes: [codexHome], now: now, calendar: calendar)
+    }
+
+    public static func today(codexHomes: [URL] = CodexHomes.discover(),
                              now: Date = Date(), calendar: Calendar = .current) -> CodexTokenUsage {
         guard let day = calendar.dateInterval(of: .day, for: now) else { return CodexTokenUsage(isPartial: true) }
         var result = CodexTokenUsage()
         var responses: Set<String> = []
-        let manager = FileManager.default
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey]
-        for name in ["sessions", "archived_sessions"] {
-            let directory = codexHome.appendingPathComponent(name)
-            do {
-                guard try directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
-                    result.isPartial = true
-                    continue
-                }
-            } catch {
-                let error = error as NSError
-                if error.domain != NSCocoaErrorDomain || error.code != NSFileReadNoSuchFileError { result.isPartial = true }
-                continue
+        for (_, directory) in CodexHomes.directories(in: codexHomes, includingArchives: true) {
+            let complete = CodexHomes.forEachLog(in: directory, since: day.start) { file, _ in
+                read(file, from: day.start, until: min(now, day.end), result: &result, responses: &responses)
             }
-            guard let files = manager.enumerator(at: directory, includingPropertiesForKeys: Array(keys), errorHandler: { _, _ in
-                result.isPartial = true
-                return true
-            }) else {
-                result.isPartial = true
-                continue
-            }
-            for case let file as URL in files where file.pathExtension == "jsonl" {
-                do {
-                    let values = try file.resourceValues(forKeys: keys)
-                    guard values.isRegularFile == true else { continue }
-                    guard let modified = values.contentModificationDate else { result.isPartial = true; continue }
-                    guard modified >= day.start else { continue }
-                    read(file, from: day.start, until: min(now, day.end), result: &result, responses: &responses)
-                } catch { result.isPartial = true }
-            }
+            if !complete { result.isPartial = true }
         }
         return result
     }

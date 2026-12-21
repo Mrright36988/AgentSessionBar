@@ -8,15 +8,14 @@ import UserNotifications
 @MainActor
 enum Diagnostics {
     static func handle(_ url: URL) {
-        guard url.host == "diag" else { return Log.write("ignored url=\(url)") }
+        guard url.host == "diag" else { return }
         let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
-        Log.write("diag \(url.path) query=\(query.map { "\($0.name)=\($0.value ?? "")" })")
         switch url.path {
         case "/status": logStatus()
         case "/notify": Notifier.shared.sendTest()
         case "/panel": PanelController.shared.toggle()
         case "/dump": dumpInbox()
-        case "/snapshot": render(InboxView(store: DeckStore.shared), to: "snapshot.png")
+        case "/snapshot": render(InboxView(store: DeckStore.shared).redacted(reason: .placeholder), to: "snapshot.png")
         case "/demo":
             let count = Int(query.first(where: { $0.name == "windows" })?.value ?? "") ?? 4
             render(InboxView(store: DemoData.store(windowCount: count)), to: "demo-\(count).png")
@@ -32,7 +31,7 @@ enum Diagnostics {
                let island = (map.islands + map.quiet).first(where: { $0.name == name }) {
                 store.jumpToWindow(island)
             }
-        default: Log.write("unknown diag action \(url.path)")
+        default: Log.write("unknown diag action")
         }
     }
 
@@ -45,7 +44,7 @@ enum Diagnostics {
 
     /// Renders `view` the way the menu bar window sizes it (to its fitting size) into `name` in the log
     /// directory, offscreen, so the layout can be checked without screen-recording permission.
-    static func render(_ view: InboxView, to name: String) {
+    static func render(_ view: some View, to name: String) {
         let host = NSHostingView(rootView: view.background(Color(nsColor: .windowBackgroundColor)))
         host.appearance = NSApp.effectiveAppearance
         let window = NSWindow(contentRect: .zero, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -66,17 +65,13 @@ enum Diagnostics {
     static func dumpInbox() {
         let store = DeckStore.shared
         let inbox = store.inbox
-        Log.write("dump sessions=\(inbox.sessions.count) waiting=\(inbox.waitingCount) notice=\(store.notice ?? "-")")
-        for window in store.usage {
-            Log.write("dump usage [\(window.tool.rawValue)] \(window.label) \(window.percent)% detail=\(window.detail ?? "-") resets=\(window.resetsAt.map { "\($0)" } ?? "-") eta=\(window.depletesAt.map { "\($0)" } ?? "-")")
-        }
-        if let note = store.usageNote { Log.write("dump usage note=\(note)") }
-        if let tokens = store.codexTokens {
-            Log.write("dump codex tokens input=\(tokens.inputTokens) cached=\(tokens.cachedInputTokens) output=\(tokens.outputTokens) responses=\(tokens.responseCount) partial=\(tokens.isPartial)")
+        Log.write("dump sessions=\(inbox.sessions.count) waiting=\(inbox.waitingCount) pending=\(inbox.pendingSessions.count) running=\(inbox.runningCount) unread=\(inbox.unreadCount)")
+        for item in store.dailyUsage {
+            let tokens = item.tokens
+            Log.write("dump \(item.tool.rawValue) tokens input=\(tokens.inputTokens) cached=\(tokens.cachedInputTokens) output=\(tokens.outputTokens) responses=\(tokens.responseCount) partial=\(tokens.isPartial)")
         }
         for session in inbox.ordered {
-            let cards = inbox.cards(for: session.id).map { "\($0.summary)\(store.canAnswer($0.id) ? "" : " (answer in Cursor)")" }
-            Log.write("dump \(inbox.state(of: session).label) [\(session.tool.rawValue)] \(session.displayTitle) | \(session.project) | id=\(session.id.prefix(8)) cards=\(cards) last=\(session.lastMessage?.prefix(40) ?? "")")
+            Log.write("dump agent=\(session.tool.rawValue) host=\(session.host.displayName) state=\(inbox.state(of: session)) pending=\(session.pendingReply != nil)")
         }
     }
 }

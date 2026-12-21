@@ -1,24 +1,27 @@
 import DeckCore
 import Foundation
 
+/// Attention can overlap a running or finished turn, even though the inbox lists it only once.
+extension Inbox {
+    var runningCount: Int { sessions.values.filter { state(of: $0) == .running }.count }
+    var unreadCount: Int { sessions.values.filter { state(of: $0) == .doneUnread }.count }
+}
+
 /// The app's single source of truth: the inbox, the hooks waiting on it, and the periodic disk scan.
 @MainActor
 final class DeckStore: ObservableObject {
     static let shared = DeckStore()
     static let socketPath = Log.directory.appendingPathComponent("hook.sock").path
 
-    /// Holding a Codex approval is only safe if the Codex plugin keeps showing its own prompt meanwhile,
-    /// which is not verified yet (spike). Until then Codex approvals are listed but answered in Cursor.
-    static let holdsCodexApprovals = false
-
     @Published private(set) var inbox = Inbox()
     @Published private(set) var usage: [UsageWindow] = []
-    @Published private(set) var codexTokens: CodexTokenUsage?
+    @Published private(set) var dailyUsage: [AgentUsage] = []
     @Published private(set) var usageNote: String?
     /// Open Cursor windows, refreshed with the disk scan; the map draws one island per window.
     @Published private(set) var windows: [IDEWindow] = []
-    /// One-line feedback for the last jump or reply, shown above the map; set it with `show(_:for:)`.
-    @Published var notice: String?
+    @Published private(set) var notice: String?
+    private var readUndo: (id: String, observedAt: Date?)?
+    var canUndoRead: Bool { readUndo != nil }
     private var noticeExpiry: Task<Void, Never>?
     private var replies: [UUID: PendingReply] = [:]
     private var server: HookServer?
@@ -34,12 +37,12 @@ final class DeckStore: ObservableObject {
     }
 
     /// A store that is never started, holding the given state: renders the UI offscreen (`DemoData`).
-    init(preview inbox: Inbox, windows: [IDEWindow], usage: [UsageWindow], codexTokens: CodexTokenUsage? = nil) {
+    init(preview inbox: Inbox, windows: [IDEWindow], usage: [UsageWindow], dailyUsage: [AgentUsage] = []) {
         isPreview = true
         self.inbox = inbox
         self.windows = windows
         self.usage = usage
-        self.codexTokens = codexTokens
+        self.dailyUsage = dailyUsage
     }
 
     func start() {
@@ -61,66 +64,79 @@ final class DeckStore: ObservableObject {
         }
         usageMonitor.onChange = { [weak self] windows, tokens, note in
             self?.usage = windows
-            self?.codexTokens = tokens
+            self?.dailyUsage = tokens
             self?.usageNote = note
         }
         usageMonitor.start()
     }
 
     func receive(_ envelope: HookEnvelope, reply: PendingReply?) {
-        guard discovery.isInteractive(envelope) else {
+        guard let sessionKey = envelope.sessionKey, let host = discovery.host(for: envelope) else {
             reply?.send(nil)  // headless runs never wait on the deck and stay out of the inbox
             return
         }
         if envelope.event != "PostToolUse" {
-            Log.write("hook \(envelope.tool.rawValue) \(envelope.event) \(envelope.sessionId?.prefix(8) ?? "-")")
+            Log.write("hook \(envelope.tool.rawValue) \(envelope.event)")
         }
-        let change = inbox.apply(envelope, at: .now)
+        let change = inbox.apply(envelope, sessionKey: sessionKey, host: host, at: .now)
         if let reply {
-            if let card = change.opened, envelope.tool == .claude || Self.holdsCodexApprovals {
+            if let card = change.opened, card.holdsReply {
                 replies[card.id] = reply
                 reply.onDrop { [weak self] in self?.release(card.id) }
             } else {
                 reply.send(nil)
             }
         }
-        change.closed.forEach(release)
+        publish(change)
+    }
 
-        guard let sessionId = envelope.sessionId, let session = inbox.sessions[sessionId] else { return }
-        if let card = change.opened {
+    private func publish(_ change: Inbox.Change) {
+        change.closed.forEach(release)
+        if let card = change.opened, let session = inbox.sessions[card.sessionId] {
             Notifier.shared.cardOpened(card, in: session, answerable: canAnswer(card.id))
-        } else if ["Stop", "StopFailure"].contains(envelope.event), inbox.state(of: session) == .doneUnread {
-            Notifier.shared.sessionDone(session)
+        }
+        for session in change.completed where session.pendingReply == nil {
+            Notifier.shared.sessionDone(session, canQueue: canQueue(session))
         }
     }
 
     /// Shows `message` until `seconds` pass or another message replaces it. A jump that worked gets a short
-    /// time: by then the deck is usually behind Cursor, and the banner would otherwise outlive what it says.
-    func show(_ message: String, for seconds: Double = 20) {
+    /// time: by then the deck is usually behind the host app.
+    func show(_ message: String, for seconds: Double = 20, undoReading session: Session? = nil) {
+        readUndo = session.map { ($0.id, $0.stateObservedAt) }
         notice = message
         noticeExpiry?.cancel()
         noticeExpiry = Task { [weak self] in
             try? await Task.sleep(for: .seconds(seconds))
-            if !Task.isCancelled { self?.notice = nil }
+            if !Task.isCancelled { self?.dismissNotice() }
         }
+    }
+
+    func dismissNotice() {
+        noticeExpiry?.cancel()
+        readUndo = nil
+        notice = nil
     }
 
     private func report(_ outcome: Jumper.Outcome) {
         switch outcome {
-        case .windowOnly(let message): show(message, for: 6)
+        case .activated(let message): show(message, for: 6)
         case .unavailable(let message): show(message)
         }
     }
 
     /// True while the hook behind this card is still waiting, so an answer from the deck takes effect.
     func canAnswer(_ cardId: UUID) -> Bool {
-        isPreview || replies[cardId] != nil
+        guard let card = inbox.cards[cardId], card.holdsReply, inbox.sessions[card.sessionId]?.canAnswerHooks == true else { return false }
+        return isPreview || replies[cardId] != nil
     }
 
     /// Answers a card from the deck; the waiting hook prints `output` and the session carries on.
     func answer(_ cardId: UUID, with output: JSONValue) {
-        guard let reply = replies.removeValue(forKey: cardId) else {
-            show("这个请求已经在别处处理过了")
+        guard canAnswer(cardId), let card = inbox.cards[cardId], let session = inbox.sessions[card.sessionId],
+              discovery.stillControls(session), let reply = replies.removeValue(forKey: cardId) else {
+            if replies[cardId] != nil { release(cardId) }
+            show("这个请求已失效，请回到原应用确认")
             return
         }
         reply.send(output)
@@ -139,34 +155,49 @@ final class DeckStore: ObservableObject {
         answerQuestion(cardId, picks: [question.text: [question.options[index].label]])
     }
 
+    /// Even a successful activation doesn't tell us which tab the user read.
     func jump(_ sessionId: String) {
-        guard let session = inbox.sessions[sessionId] else { return }
-        inbox.markRead(sessionId)
+        guard let session = inbox.sessions[sessionId] else { return show("会话已不在收件箱中") }
         Task { report(await Jumper.jump(to: session)) }
     }
 
-    /// Raises the window an island stands for, without marking any of its sessions read.
+    /// Raises the selected group without marking any of its sessions read.
     func jumpToWindow(_ island: Island) {
-        guard let window = windows.first(where: { Set($0.workspaceFolders.map { ($0 as NSString).standardizingPath }) == Set(island.folders) }) else {
-            show("「\(island.name)」不在打开的 Cursor 窗口里")
-            return
-        }
-        Task { report(await Jumper.raise(window, name: island.name)) }
+        Task { report(await Jumper.jump(to: island, windows: windows)) }
+    }
+
+    func canQueue(_ session: Session) -> Bool {
+        session.pendingReply == nil && inbox.state(of: session) == .doneUnread && discovery.canQueue(session, windows: windows)
     }
 
     func replyToCodex(_ sessionId: String, text: String) {
+        guard !isPreview, let session = inbox.sessions[sessionId], canQueue(session), discovery.stillControls(session) else {
+            show("会话来源或状态已变化，请在原应用中回复")
+            return
+        }
         Task {
-            if let error = await CodexQueue.send(text, to: sessionId) {
+            // The next prompt, not this asynchronous callback, advances the session to a new turn.
+            if let error = await CodexQueue.send(text, to: session.nativeID) {
                 show("回复没有发出去：\(error)")
-            } else {
-                inbox.markRead(sessionId)
-                notice = nil
+            } else if inbox.sessions[sessionId]?.stateObservedAt == session.stateObservedAt {
+                show("已发送到 Codex", for: 4)
             }
         }
     }
 
     func markRead(_ sessionId: String) {
+        guard let session = inbox.sessions[sessionId], inbox.state(of: session) == .doneUnread else { return }
         inbox.markRead(sessionId)
+        show("已标为已读", for: 12, undoReading: session)
+    }
+
+    func undoRead() {
+        guard let readUndo else { return }
+        if inbox.restoreUnread(readUndo.id, observedAt: readUndo.observedAt) {
+            dismissNotice()
+        } else {
+            show("会话已更新，无法撤销已读", for: 6)
+        }
     }
 
     private func release(_ cardId: UUID) {
@@ -176,38 +207,11 @@ final class DeckStore: ObservableObject {
     }
 
     private func refresh() async {
-        let windows = await scanner.cursorWindows()
-        if windows != self.windows { self.windows = windows }
-        let live = await scanner.liveClaudeSessions()
-        let codexThreads = await scanner.recentCodexThreads()
-        let codexIds = Set(inbox.sessions.values.filter { $0.tool == .codex }.map(\.id)).union(codexThreads.map(\.id))
-        let codexTitles = await scanner.codexTitles(for: Array(codexIds))
-        let now = Date()
-        let liveIds = Set(live.map(\.id))
-        discovery.noteLiveClaude(liveIds)
-        for found in live {
-            inbox.discovered(id: found.id, tool: .claude, cwd: found.cwd, title: found.title, busy: found.busy,
-                             activeAt: found.activeAt, at: now)
-        }
-        for found in codexThreads {
-            inbox.discovered(id: found.id, tool: .codex, cwd: found.cwd, title: codexTitles[found.id], busy: found.busy,
-                             activeAt: found.activeAt, at: now)
-        }
-        let recentCodex = Set(codexThreads.map(\.id))
-        for session in inbox.sessions.values {
-            switch session.tool {
-            case .claude where !liveIds.contains(session.id):
-                inbox.removeSession(session.id).forEach(release)
-            case .codex where inbox.cards(for: session.id).isEmpty && !recentCodex.contains(session.id)
-                && now.timeIntervalSince(session.updatedAt) > 2 * 3600:
-                inbox.removeSession(session.id).forEach(release)
-            case .codex:
-                if let title = codexTitles[session.id] {
-                    inbox.discovered(id: session.id, tool: .codex, cwd: session.cwd, title: title, busy: nil, at: now)
-                }
-            default:
-                break
-            }
-        }
+        let scan = await scanner.scan()
+        if scan.windows != windows { windows = scan.windows }
+        discovery.note(scan)
+        let change = inbox.merge(scan)
+        publish(change)
+        Notifier.shared.syncPending(inbox)
     }
 }

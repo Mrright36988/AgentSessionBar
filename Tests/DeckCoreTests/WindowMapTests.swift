@@ -53,6 +53,33 @@ private func island(_ name: String, in islands: [Island]) -> Island? {
     #expect(map.quiet.map(\.name) == ["其他", "probe-ws"])  // most recent activity first
 }
 
+@Test func aPendingReplyGetsAnAmberBeaconEvenWhenTheAgentIsStillRunning() throws {
+    var inbox = Inbox()
+    let request = PendingReplyInfo(id: "question", question: nil, createdAt: t0)
+    inbox.discovered(id: "asking", tool: .opencode, cwd: "/w", title: nil, busy: true,
+                     activeAt: t0, host: .t3, pendingReply: request, at: t0)
+    // Four newer sessions would otherwise take every beacon slot, and the other app would win the island.
+    for i in 1...4 {
+        inbox.discovered(id: "other-\(i)", tool: .codex, cwd: "/w", title: nil, busy: true,
+                         activeAt: t0.addingTimeInterval(Double(i)), host: .t3, at: t0.addingTimeInterval(5))
+    }
+    inbox.apply(HookEnvelope(tool: .codex, event: "Stop", wait: false, payload: .object(["session_id": .string("done")])),
+                host: .orca, at: t0.addingTimeInterval(6))
+    let map = WindowMap.build(windows: [], inbox: inbox, maxIslands: 1)
+    let first = try #require(map.islands.first)
+    #expect(first.host == .t3)
+    #expect(first.members.first?.sessionId == "asking")
+    #expect(first.count(.waiting) == 1)
+    #expect(first.count(.running) == 4)
+    #expect(inbox.waitingCount == 0)
+    #expect(inbox.sessions.values.count { inbox.state(of: $0) == .running } == 5)
+
+    inbox.discovered(id: "asking", tool: .opencode, cwd: "/w", title: nil, busy: true, host: .t3, at: t0.addingTimeInterval(7))
+    let resolved = WindowMap.build(windows: [], inbox: inbox, maxIslands: 1)
+    #expect(resolved.islands.first?.host == .orca)
+    #expect(resolved.quiet.first?.count(.running) == 5)
+}
+
 @Test func windowsWithoutSessionsStillGetAnIsland() {
     let map = WindowMap.build(windows: windows, inbox: Inbox())
     #expect(map.islands.count == 4)
@@ -64,6 +91,27 @@ private func island(_ name: String, in islands: [Island]) -> Island? {
 @Test func duplicateLockFilesForOneWindowMakeOneIsland() {
     let map = WindowMap.build(windows: windows + [windows[0]], inbox: Inbox())
     #expect(map.islands.count == 4)
+}
+
+@Test func aSharedProjectKeepsItsCursorWindowAndIndependentApplicationGroups() throws {
+    var inbox = Inbox()
+    let sources: [(Tool, AgentHost)] = [(.codex, .cursor), (.codex, .t3), (.opencode, .t3),
+                                      (.codex, .orca), (.codex, .codex), (.opencode, .unknown)]
+    for (index, source) in sources.enumerated() {
+        inbox.discovered(id: "s\(index)", tool: source.0, cwd: "/w/workspace", title: "Same", busy: true,
+                         host: source.1, at: t0)
+    }
+    let groups = WindowMap.build(windows: [windows[0]], inbox: inbox).islands
+    #expect(groups.count == 5)
+    #expect(groups.first { $0.host == .cursor }?.members.map(\.sessionId) == ["s0"])
+    let t3 = try #require(groups.first { $0.host == .t3 })
+    #expect(t3.members.map(\.sessionId).sorted() == ["s1", "s2"])
+    #expect(t3.host.target == .application("com.t3tools.t3code"))
+    #expect(groups.first { $0.host == .orca }?.host.target == .application("com.stablyai.orca"))
+    #expect(groups.first { $0.host == .codex }?.host.target == .application("com.openai.codex"))
+    let unknown = try #require(groups.first { $0.host == .unknown })
+    #expect(unknown.host.target == .none)
+    #expect(inbox.sessions["s0"]?.sourceLabel != inbox.sessions["s1"]?.sourceLabel)
 }
 
 @Test func gridGrowsWithTheNumberOfIslands() {

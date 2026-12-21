@@ -1,19 +1,19 @@
 import CoreGraphics
 import Foundation
 
-/// One Cursor window on the deck's map, with the sessions that run in it.
+/// One Cursor window or host app on the deck's map, with the sessions that run in it.
 public struct Island: Sendable, Equatable, Identifiable {
     public struct Member: Sendable, Equatable {
         public let sessionId: String
         public let state: SessionState
     }
 
-    /// The window's folders, standardized, sorted and joined; `WindowMap.otherID` for sessions outside
-    /// every open window. The lock file's pid cannot tell windows apart: they all report Cursor's pid.
+    /// Cursor windows use standardized folders rather than the shared PID. Other apps use their own keys.
     public let id: String
     public let name: String
+    public let host: AgentHost
     public let folders: [String]
-    /// In inbox order: waiting, new, running, idle; newest first within a state.
+    /// Map priority: hook cards and pending replies, then new, running, idle.
     public let members: [Member]
     public let lastActive: Date?
 
@@ -27,26 +27,40 @@ public struct Island: Sendable, Equatable, Identifiable {
 public enum WindowMap {
     public static let otherID = "~other"
 
-    /// Groups sessions by the Cursor window they run in (the deepest folder that contains their directory).
-    /// The busiest `maxIslands` windows go on the map, busiest first: something waiting, then something
+    /// Only Cursor uses the deepest matching window. Other clients form one group per host app.
+    /// The busiest `maxIslands` groups go on the map, busiest first: something waiting, then something
     /// new, then something running, then the most recent activity. The rest come back as `quiet`.
     public static func build(windows: [IDEWindow], inbox: Inbox, maxIslands: Int = 6) -> (islands: [Island], quiet: [Island]) {
-        var folders: [String: [String]] = [:]
+        var groups: [String: (name: String, host: AgentHost, folders: [String])] = [:]
         for window in windows {
-            folders[key(window)] = window.workspaceFolders.map { ($0 as NSString).standardizingPath }
+            let paths = window.workspaceFolders.map { ($0 as NSString).standardizingPath }
+            groups[key(window)] = (name(for: paths), .cursor, paths)
         }
         var members: [String: [Island.Member]] = [:]
         var active: [String: Date] = [:]
         for session in inbox.ordered {
-            let id = WorkspaceResolver.window(containing: session.cwd, in: windows).map(key) ?? otherID
-            members[id, default: []].append(Island.Member(sessionId: session.id, state: inbox.state(of: session)))
+            let id: String
+            switch session.host.target {
+            case .cursorWindow:
+                id = WorkspaceResolver.window(containing: session.cwd, in: windows).map(key) ?? otherID
+                if id == otherID { groups[id] = ("其他", .cursor, []) }
+            case .application(let bundle):
+                id = "~app:\(bundle)"
+                groups[id] = (session.host.displayName, session.host, [])
+            case .none:
+                id = "~unknown:\(session.tool.rawValue)"
+                groups[id] = (session.tool.displayName, session.host, [])
+            }
+            // One beacon per session: a request takes precedence over its underlying activity on the map only.
+            let state: SessionState = session.pendingReply == nil ? inbox.state(of: session) : .waiting
+            members[id, default: []].append(Island.Member(sessionId: session.id, state: state))
             active[id] = max(active[id] ?? .distantPast, session.updatedAt)
         }
-        var all = folders.map { id, paths in
-            Island(id: id, name: name(for: paths), folders: paths, members: members[id] ?? [], lastActive: active[id])
-        }
-        if let others = members[otherID] {
-            all.append(Island(id: otherID, name: "其他", folders: [], members: others, lastActive: active[otherID]))
+        var all = groups.map { id, group in
+            // The map only has four beacon slots. Promote newly amber members ahead of newer blue ones.
+            let ordered = members[id]?.sorted { $0.state < $1.state } ?? []
+            return Island(id: id, name: group.name, host: group.host, folders: group.folders,
+                          members: ordered, lastActive: active[id])
         }
         all.sort(by: busierFirst)
         return (Array(all.prefix(maxIslands)), Array(all.dropFirst(maxIslands)))

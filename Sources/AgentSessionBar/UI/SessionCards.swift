@@ -6,47 +6,123 @@ struct SessionRow: View {
     let session: Session
     let state: SessionState
     let cards: [Card]
+    let selected: Bool
+    let expanded: Bool
+    let toggle: () -> Void
+    @State private var hovered = false
+    @State private var reply = ""
+
+    private var pending: PendingReplyInfo? { cards.isEmpty ? session.pendingReply : nil }
+
+    private var preview: String? {
+        if let pending { return pending.question }
+        guard state == .doneUnread || state == .idle, let message = session.lastMessage else { return nil }
+        return String(message.prefix(320)).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var border: Color {
+        if selected { return HUD.run }
+        return pending == nil ? .clear : HUD.wait.opacity(0.24)
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button { store.jump(session.id) } label: {
-                HStack(alignment: .top, spacing: 10) {
-                    Beacon(state: state).padding(.top, 1)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(session.displayTitle).font(.system(size: 13, weight: .medium)).lineLimit(1)
-                            Spacer(minLength: 4)
-                            TimelineView(.periodic(from: .now, by: 30)) { _ in
-                                Text(ago(cards.first?.createdAt ?? session.updatedAt)).font(.system(size: 11)).foregroundStyle(HUD.text3)
-                            }
-                        }
-                        Text("\(session.tool == .claude ? "Claude" : "Codex") · \(session.project)")
-                            .font(.system(size: 11)).foregroundStyle(HUD.text2)
-                        if cards.isEmpty, state == .doneUnread, let message = session.lastMessage {
-                            Text(message).font(.system(size: 11)).foregroundStyle(HUD.text2).lineLimit(3)
-                        }
+        VStack(alignment: .leading, spacing: 0) {
+            Button(action: toggle) {
+                VStack(alignment: .leading, spacing: 3) {
+                    titleLine
+                    if !session.displayTitle.isEmpty {
+                        Text(session.displaySubtitle)
+                            .font(.system(size: 11.5)).foregroundStyle(HUD.text2).lineLimit(expanded ? nil : 1)
+                    }
+                    if let preview, !preview.isEmpty {
+                        Text(preview).font(.system(size: 12)).foregroundStyle(pending == nil ? HUD.text2 : HUD.text)
+                            .lineLimit(expanded ? nil : 2).padding(.top, 2)
                     }
                 }
+                .multilineTextAlignment(.leading)
+                .padding(.horizontal, 11).padding(.vertical, 9)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("跳到这个会话所在的窗口")
-            ForEach(cards) { CardView(store: store, card: $0) }
-            if cards.isEmpty, state == .doneUnread {
-                DoneActions(store: store, session: session)
+            .help(expanded ? "收起操作" : "展开操作")
+            .accessibilityValue(expanded ? "已展开" : "已收起")
+            if expanded { actions.padding(.horizontal, 11).padding(.bottom, 9) }
+            // Never hide a live hook behind disclosure or let a row shortcut approve it.
+            ForEach(cards) { card in
+                CardView(store: store, card: card, host: session.host)
+                    .padding(.horizontal, 8).padding(.bottom, 8)
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, 7)
+        .background(RoundedRectangle(cornerRadius: 10).fill(pending == nil ? HUD.surface : HUD.wait.opacity(0.07)))
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.white.opacity(hovered || expanded ? 0.035 : 0)))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(border))
+        .onHover { hovered = $0 }
+        .padding(.horizontal, 12).padding(.bottom, 5)
+    }
+
+    private var titleLine: some View {
+        let time = cards.last?.createdAt ?? pending?.createdAt ?? session.updatedAt
+        return HStack(alignment: .firstTextBaseline, spacing: 7) {
+            Text(session.displayTitle.isEmpty ? session.sourceLabel : session.displayTitle)
+                .font(.system(size: 13.5, weight: .semibold)).lineLimit(expanded ? nil : 1)
+            Spacer(minLength: 0)
+            if pending != nil && (state == .running || state == .doneUnread) {
+                Label(state.label, systemImage: state == .running ? "circle.dashed" : "checkmark")
+                    .font(.system(size: 10, weight: .medium)).foregroundStyle(HUD.color(state))
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(Capsule().fill(HUD.color(state).opacity(0.12))).fixedSize()
+            }
+            TimelineView(.periodic(from: .now, by: 30)) { _ in
+                Text(ago(time)).font(.system(size: 11).monospacedDigit()).foregroundStyle(HUD.text3).fixedSize()
+            }
+            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                .font(.system(size: 10, weight: .semibold)).foregroundStyle(HUD.text3)
+        }
+    }
+
+    private var actions: some View {
+        VStack(alignment: .leading, spacing: 7) {
+            if state == .doneUnread, store.canQueue(session) {
+                HStack {
+                    TextField("回复 Codex…", text: $reply).textFieldStyle(.roundedBorder).onSubmit(send)
+                    Button("发送", action: send)
+                        .buttonStyle(HUDButtonStyle(accent: HUD.run))
+                        .disabled(reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+            }
+            HStack(spacing: 8) {
+                if session.host.target != .none {
+                    Button(session.host.jumpLabel) { store.jump(session.id) }
+                        .buttonStyle(HUDButtonStyle(accent: HUD.run)).help(session.host.jumpHelp)
+                } else {
+                    Text(session.host.jumpHelp).font(.caption).foregroundStyle(HUD.text2)
+                }
+                if state == .doneUnread {
+                    Button("标为已读") { store.markRead(session.id) }.buttonStyle(HUDButtonStyle())
+                }
+                if pending != nil {
+                    Text("请在原应用中回复").font(.caption).foregroundStyle(HUD.text2)
+                }
+            }
+        }
+        .controlSize(.small)
+    }
+
+    private func send() {
+        let text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return }
+        store.replyToCodex(session.id, text: text)
+        reply = ""
     }
 
     private func ago(_ date: Date) -> String {
         let seconds = Int(Date().timeIntervalSince(date))
         switch seconds {
         case ..<60: return "刚刚"
-        case ..<3600: return "\(seconds / 60) 分钟"
-        case ..<86400: return "\(seconds / 3600) 小时"
-        default: return "\(seconds / 86400) 天"
+        case ..<3600: return "\(seconds / 60) 分钟前"
+        case ..<86400: return "\(seconds / 3600) 小时前"
+        default: return "\(seconds / 86400) 天前"
         }
     }
 }
@@ -54,6 +130,7 @@ struct SessionRow: View {
 private struct CardView: View {
     @ObservedObject var store: DeckStore
     let card: Card
+    let host: AgentHost
     @State private var picks: [String: Set<String>] = [:]
     @State private var other = ""
 
@@ -73,7 +150,7 @@ private struct CardView: View {
                         Button("允许") { store.answer(card.id, with: HookAnswer.allow()) }
                             .buttonStyle(HUDButtonStyle(accent: HUD.wait))
                     } else {
-                        Text("请在 Cursor 里处理").font(.caption).foregroundStyle(HUD.text2)
+                        Text("请在 \(host.displayName) 里处理").font(.caption).foregroundStyle(HUD.text2)
                         Spacer()
                     }
                 }
@@ -87,7 +164,7 @@ private struct CardView: View {
                         .disabled(!questions.allSatisfy { !(picks[$0.text] ?? []).isEmpty })
                 }
                 if !answerable {
-                    Text("请在 Cursor 里回答").font(.caption).foregroundStyle(HUD.text2)
+                    Text("请在 \(host.displayName) 里回答").font(.caption).foregroundStyle(HUD.text2)
                 }
             }
         }
@@ -191,50 +268,5 @@ private struct DetailBody: View {
         if line.hasPrefix("+ ") { return HUD.done }
         if line.hasPrefix("- ") { return Color(hex: 0xFF7B72) }
         return HUD.text2
-    }
-}
-
-private struct DoneActions: View {
-    @ObservedObject var store: DeckStore
-    let session: Session
-    @State private var reply = ""
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if session.tool == .codex {
-                HStack {
-                    TextField("回复 Codex…", text: $reply).textFieldStyle(.roundedBorder).onSubmit(send)
-                    Button("发送", action: send)
-                        .buttonStyle(HUDButtonStyle(accent: HUD.run))
-                        .disabled(reply.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-            HStack {
-                Button("跳到会话") { store.jump(session.id) }.buttonStyle(HUDButtonStyle())
-                Button("标为已读") { store.markRead(session.id) }.buttonStyle(HUDButtonStyle())
-                Spacer()
-            }
-        }
-        .controlSize(.small)
-        .padding(.leading, 20)
-    }
-
-    private func send() {
-        let text = reply.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return }
-        store.replyToCodex(session.id, text: text)
-        reply = ""
-    }
-}
-
-extension Card {
-    var summary: String {
-        switch kind {
-        case .approval(let tool, let input):
-            let detail = ApprovalDetail(toolName: tool, input: input)
-            return "\(detail.headline)：\(detail.body.prefix(80))"
-        case .question(let questions, _):
-            return "提问：\(questions.first?.text ?? "")"
-        }
     }
 }

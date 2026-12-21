@@ -76,6 +76,26 @@ private func tokenSnapshot(at: String = "2026-11-13T02:00:00Z", info: Bool = tru
     }
 }
 
+@Test func codexSourceCountsAllHomesWithOneResponseSetIncludingArchivedChildren() throws {
+    try withTokenFixture { f in
+        let source = CodexSource()
+        let context = AgentContext(home: f.home, now: f.now, calendar: f.calendar)
+        #expect(source.usage(in: context) == nil)
+        try f.write(".t3/userdata/settings.json", [#"{"providerInstances":{"custom":{"driver":"codex","enabled":true,"config":{"homePath":"~/personal"}}}}"#])
+        try f.write(".codex/sessions/main.jsonl", [tokenMeta("main"), tokenRecord("shared")])
+        try f.write("personal/sessions/copy.jsonl", [tokenMeta("main"), tokenRecord("shared"), tokenRecord("new")])
+        try f.write("personal/archived_sessions/child.jsonl", [
+            #"{"type":"session_meta","payload":{"id":"child","thread_source":"subagent","source":"vscode"}}"#,
+            tokenRecord("child-response", thread: "child")])
+        try f.write("Library/Application Support/orca/codex-runtime-home/home/archived_sessions/orca.jsonl",
+                    [tokenMeta("main"), tokenRecord("shared"), tokenRecord("archived")])
+        try f.write(".codex/backups/sessions/bad.jsonl", [tokenMeta("main"), tokenRecord("backup")])
+        try f.write("personal/sessions/backups/bad.jsonl", [tokenMeta("main"), tokenRecord("nested-backup")])
+        #expect(source.usage(in: context) == DailyTokens(inputTokens: 400, cachedInputTokens: 160,
+                                                         outputTokens: 80, responseCount: 4))
+    }
+}
+
 @Test func codexTokensCountSubagentsWithoutRecountingTheirCopiedHistory() throws {
     try withTokenFixture { f in
         try f.write("sessions/main.jsonl", [tokenMeta("main"), tokenRecord("parent")])

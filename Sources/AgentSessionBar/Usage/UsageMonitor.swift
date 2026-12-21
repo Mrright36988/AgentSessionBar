@@ -1,20 +1,20 @@
 import DeckCore
 import Foundation
 
-/// Polls Claude limits and today's local Codex tokens; forecasts apply only to limits.
+/// Polls local daily tokens separately from Claude's quota and forecast.
 @MainActor
 final class UsageMonitor {
-    var onChange: (([UsageWindow], CodexTokenUsage?, String?) -> Void)?
+    var onChange: (([UsageWindow], [AgentUsage], String?) -> Void)?
 
     private var claude: [UsageWindow] = []
-    private var codexTokens: CodexTokenUsage?
+    private var dailyUsage: [AgentUsage] = []
     private var claudeNote: String?
     private var samples: [String: [(at: Date, percent: Double)]] = [:]
 
     func start() {
         Task {
             while !Task.isCancelled {
-                await refreshCodex()
+                await refreshDailyUsage()
                 try? await Task.sleep(for: .seconds(60))
             }
         }
@@ -33,12 +33,14 @@ final class UsageMonitor {
         } else {
             claudeNote = "Claude 额度暂时取不到（读取接口是实验性的，可能随插件升级变化）"
         }
-        onChange?(claude, codexTokens, claudeNote)
+        onChange?(claude, dailyUsage, claudeNote)
     }
 
-    private func refreshCodex() async {
-        codexTokens = await Task.detached(priority: .utility) { CodexTokenUsageReader.today() }.value
-        onChange?(claude, codexTokens, claudeNote)
+    private func refreshDailyUsage() async {
+        dailyUsage = await Task.detached(priority: .utility) {
+            AgentRegistry.standard.usage(in: AgentContext())
+        }.value
+        onChange?(claude, dailyUsage, claudeNote)
     }
 
     /// Adds a sample per limit (restarting the history when usage drops, i.e. after a reset) and forecasts.

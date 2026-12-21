@@ -15,8 +15,8 @@ enum HUD {
     static let text = Color(hex: 0xEEF3FA)
     static let text2 = Color(hex: 0xA9B6C9)
     static let text3 = Color(hex: 0x8291A7)
-    static let claude = Color(hex: 0xE8916F)
-    static let codex = Color(hex: 0x8FB3FF)
+    static let quota = Color(hex: 0xE8916F)
+    static let tokens = Color(hex: 0x8FB3FF)
 
     static func color(_ state: SessionState) -> Color {
         switch state {
@@ -96,6 +96,18 @@ extension SessionState {
         case .doneUnread: return "新完成"
         case .running: return "在跑"
         case .idle: return "已读"
+        }
+    }
+}
+
+extension AgentHost {
+    var jumpLabel: String { target == .cursorWindow ? "跳到这个窗口" : "切到应用" }
+
+    var jumpHelp: String {
+        switch target {
+        case .cursorWindow: "把这个 Cursor 窗口切到前台"
+        case .application: "切到已运行的 \(displayName)，在应用内选择会话"
+        case .none: "未识别会话所在的应用"
         }
     }
 }

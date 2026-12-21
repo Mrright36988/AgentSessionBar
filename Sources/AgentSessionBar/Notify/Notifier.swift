@@ -14,12 +14,13 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
 
     private var categories: [String: UNNotificationCategory] = [:]
+    private var pendingIDs: [String: String]?
 
     func setUp() {
         let center = UNUserNotificationCenter.current()
         center.delegate = self
         let view = UNNotificationAction(identifier: Action.view, title: "查看")
-        let open = UNNotificationAction(identifier: Action.open, title: "跳到会话")
+        let open = UNNotificationAction(identifier: Action.open, title: "切到前台")
         let read = UNNotificationAction(identifier: Action.read, title: "标为已读")
         for category in [
             UNNotificationCategory(identifier: "APPROVAL", actions: [
@@ -27,7 +28,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                 UNNotificationAction(identifier: Action.deny, title: "拒绝", options: [.destructive]), view,
             ], intentIdentifiers: []),
             UNNotificationCategory(identifier: "VIEW", actions: [view, open], intentIdentifiers: []),
+            UNNotificationCategory(identifier: "VIEW_ONLY", actions: [view], intentIdentifiers: []),
             UNNotificationCategory(identifier: "DONE", actions: [open, read], intentIdentifiers: []),
+            UNNotificationCategory(identifier: "DONE_READ", actions: [view, read], intentIdentifiers: []),
             UNNotificationCategory(identifier: "DONE_CODEX", actions: [
                 UNTextInputNotificationAction(identifier: Action.reply, title: "回复", options: [],
                                               textInputButtonTitle: "发送", textInputPlaceholder: "回复 Codex"),
@@ -46,31 +49,54 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     func cardOpened(_ card: Card, in session: Session, answerable: Bool) {
         let content = UNMutableNotificationContent()
-        content.title = "\(session.tool == .claude ? "Claude" : "Codex") 等你处理 · \(session.project)"
-        content.subtitle = session.displayTitle
+        content.title = "\(session.sourceLabel) 等你处理"
         content.userInfo = ["card": card.id.uuidString, "session": session.id]
         content.sound = .default
+        content.categoryIdentifier = session.host.target == .none ? "VIEW_ONLY" : "VIEW"
         switch card.kind {
         case .approval(let tool, let input):
             let detail = ApprovalDetail(toolName: tool, input: input)
-            content.body = "\(detail.headline)\n\(detail.body.prefix(300))"
-            content.categoryIdentifier = answerable && detail.fitsInNotification ? "APPROVAL" : "VIEW"
+            if answerable && detail.fitsInNotification && tool != "AskUserQuestion" {
+                content.body = "\(detail.headline)\n\(detail.body)"
+                content.categoryIdentifier = "APPROVAL"
+            } else {
+                content.body = "打开收件箱查看请求详情"
+            }
         case .question(let questions, _):
-            let first = questions[0]
-            content.body = ([first.text] + first.options.map { "· \($0.label)" }).joined(separator: "\n")
-            let simple = questions.count == 1 && !first.multiSelect && (1...3).contains(first.options.count)
-            content.categoryIdentifier = answerable && simple ? questionCategory(first.options.map(\.label)) : "VIEW"
+            content.body = answerable ? "打开收件箱查看并回答问题" : "请在原应用中回答问题"
+            if answerable, questions.count == 1, let first = questions.first, !first.multiSelect,
+               (1...3).contains(first.options.count) {
+                content.categoryIdentifier = questionCategory(first.options.map(\.label))
+            }
         }
         post(content, id: card.id.uuidString)
     }
 
-    func sessionDone(_ session: Session) {
+    /// Establish a baseline on launch. Only a new question needs a notification, not every scan.
+    func syncPending(_ inbox: Inbox) {
+        // A hook card can temporarily hide the row without resolving the host's request.
+        let current = inbox.sessions.compactMapValues { $0.pendingReply?.id }
+        defer { pendingIDs = current }
+        guard let pendingIDs else { return }
+        for session in inbox.pendingSessions where pendingIDs[session.id] != current[session.id] {
+            let content = UNMutableNotificationContent()
+            content.title = "\(session.sourceLabel) 有问题待回复"
+            content.body = "请在原应用中查看并回复"
+            content.userInfo = ["session": session.id]
+            content.categoryIdentifier = session.host.target == .none ? "VIEW_ONLY" : "VIEW"
+            post(content, id: "pending-\(session.id)")
+        }
+        let resolved = pendingIDs.keys.filter { current[$0] == nil }.map { "pending-\($0)" }
+        if !resolved.isEmpty { UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: resolved) }
+    }
+
+    func sessionDone(_ session: Session, canQueue: Bool) {
         let content = UNMutableNotificationContent()
-        content.title = "\(session.tool == .claude ? "Claude" : "Codex") 完成 · \(session.project)"
-        content.subtitle = session.displayTitle
-        content.body = String((session.lastMessage ?? "").prefix(240))
+        content.title = "\(session.sourceLabel) 已完成"
+        content.body = "打开收件箱查看结果"
         content.userInfo = ["session": session.id]
-        content.categoryIdentifier = session.tool == .codex ? "DONE_CODEX" : "DONE"
+        content.userInfo["observedAt"] = session.stateObservedAt?.timeIntervalSinceReferenceDate
+        content.categoryIdentifier = canQueue ? "DONE_CODEX" : session.host.target == .none ? "DONE_READ" : "DONE"
         post(content, id: "done-\(session.id)")
     }
 
@@ -110,9 +136,10 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         let info = response.notification.request.content.userInfo
         let card = (info["card"] as? String).flatMap(UUID.init(uuidString:))
         let session = info["session"] as? String
+        let observedAt = info["observedAt"] as? Double
         let text = (response as? UNTextInputNotificationResponse)?.userText
         Task { @MainActor in
-            Notifier.handle(action: action, card: card, session: session, text: text)
+            Notifier.handle(action: action, card: card, session: session, observedAt: observedAt, text: text)
         }
         completionHandler()
     }
@@ -123,7 +150,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         completionHandler([.banner, .sound, .list])
     }
 
-    private static func handle(action: String, card: UUID?, session: String?, text: String?) {
+    private static func handle(action: String, card: UUID?, session: String?, observedAt: Double?, text: String?) {
         let store = DeckStore.shared
         Log.write("notification action=\(action) card=\(card?.uuidString.prefix(8) ?? "-")")
         switch action {
@@ -133,14 +160,22 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
             if let card { store.answer(card, with: HookAnswer.deny("在 AgentSessionBar 里拒绝")) }
         case _ where action.hasPrefix(Action.option):
             if let card, let index = Int(action.dropFirst(Action.option.count)) { store.answerQuestion(card, option: index) }
-        case Action.reply:
-            if let session, let text, !text.isEmpty { store.replyToCodex(session, text: text) }
-        case Action.read:
-            if let session { store.markRead(session) }
+        case Action.reply, Action.read:
+            // A delivered notification can outlive the completion it belongs to.
+            guard let session, let observedAt,
+                  store.inbox.sessions[session]?.stateObservedAt?.timeIntervalSinceReferenceDate == observedAt else { return }
+            if action == Action.read { store.markRead(session) }
+            else if let text, !text.isEmpty { store.replyToCodex(session, text: text) }
         case Action.open:
             if let session { store.jump(session) }
-        default:  // "查看" or a click on the notification body
-            if card != nil { PanelController.shared.show() } else if let session { store.jump(session) }
+        case Action.view:
+            PanelController.shared.show()
+        case UNNotificationDefaultActionIdentifier:
+            if card != nil { PanelController.shared.show() }
+            else if let session, let target = store.inbox.sessions[session]?.host.target {
+                if target == .none { PanelController.shared.show() } else { store.jump(session) }
+            }
+        default: break
         }
     }
 }

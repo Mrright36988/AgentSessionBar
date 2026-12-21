@@ -150,7 +150,10 @@ def uninstall(paths=DEFAULT):
         retrust = retrust or (path == paths.codex_hooks and bool(installed(load(path), is_legacy)))
         data = strip(load(path))
         backups = sorted(glob.glob(path + ".bak.agentsessionbar-*")) or sorted(glob.glob(path + ".bak.agent-deck-*"))
-        if backups and load(backups[-1]) == data:
+        original = load(backups[-1]) if backups else None
+        if original is not None and "hooks" not in original and data.get("hooks") == {}:
+            del data["hooks"]
+        if original == data:
             shutil.copy2(backups[-1], path)
             print("restored %s byte-for-byte from %s" % (path, os.path.basename(backups[-1])))
         else:
