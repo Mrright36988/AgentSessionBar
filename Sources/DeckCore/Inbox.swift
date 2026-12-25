@@ -270,7 +270,7 @@ public struct Inbox: Sendable {
         refresh(item, id: id, tool: tool, pendingReply: pendingReply, at: now, change: &change)
     }
 
-    private mutating func refresh(_ item: SessionObservation, id: String, tool: Tool, pendingReply: PendingReplyInfo?,
+    private mutating func refresh(_ item: SessionObservation, id: String, tool: Tool, pendingReply: PendingReplyInfo?, readAt: Date? = nil,
                                   displayAlias: HostIndex.DisplayAlias? = nil,
                                   stopped: Bool = false, conflict: Bool = false, at now: Date, change: inout Change) {
         let busy = stopped ? nil : item.busy
@@ -288,6 +288,7 @@ public struct Inbox: Sendable {
         if conflict { session.title = nil }
         else if let title = item.title, !title.isEmpty { session.title = title }
 
+        var finished = false
         if let busy, sessions[id] == nil || activeAt.map({ observed in
             session.latestStateAt.map { observed > $0 } ?? true
         }) == true {
@@ -296,17 +297,22 @@ public struct Inbox: Sendable {
                previous < start, start <= activeAt {
                 session.observe(running: true, at: start)
             }
-            let finished = session.running && !busy
+            finished = session.running && !busy
             session.observe(running: busy, at: activeAt)
             if busy || finished { session.turnStartedAt = item.turnStartedAt }
             if finished {
                 change.closed += closeCards { $0.sessionId == id && !$0.holdsReply }
                 session.lastMessage = item.resultPreview
-                if state(of: session) == .doneUnread {
-                    session.completionAnnounced = true
-                    change.completed.append(session)
-                }
             }
+        }
+        if !conflict, let readAt, state(of: session) == .doneUnread,
+           let completedAt = session.latestStateAt ?? session.stateObservedAt, readAt >= completedAt {
+            session.unread = false
+            session.completionAnnounced = true
+        }
+        if finished && state(of: session) == .doneUnread {
+            session.completionAnnounced = true
+            change.completed.append(session)
         }
         // A Stop can arrive before the rollout has its final text. Require the same observed start
         // or a turn interval containing that hook; never replace the hook's own message.
@@ -334,6 +340,7 @@ public struct Inbox: Sendable {
                 seen.insert(key)
                 guard (sessions[key]?.updatedAt ?? .distantPast) <= scan.now else { continue }
                 refresh(item, id: key, tool: tool, pendingReply: scan.hosts.pendingReply(for: tool, id: item.id, host: item.host),
+                        readAt: scan.hosts.readAt(for: tool, id: item.id, host: item.host),
                         displayAlias: scan.hosts.displayAlias(for: tool, session: item, previous: sessions[key]?.displayAlias),
                         stopped: batch.stopped.contains(item.id), conflict: scan.hosts.host(for: tool, id: item.id) == .unknown,
                         at: scan.now, change: &change)

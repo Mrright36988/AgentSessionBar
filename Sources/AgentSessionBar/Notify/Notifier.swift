@@ -15,6 +15,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     private var categories: [String: UNNotificationCategory] = [:]
     private var pendingIDs: [String: String]?
+    private var deliveredDone: Set<String> = []
 
     func setUp() {
         let center = UNUserNotificationCenter.current()
@@ -97,7 +98,29 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
         content.userInfo = ["session": session.id]
         content.userInfo["observedAt"] = session.stateObservedAt?.timeIntervalSinceReferenceDate
         content.categoryIdentifier = canQueue ? "DONE_CODEX" : session.host.target == .none ? "DONE_READ" : "DONE"
+        deliveredDone.insert(session.id)
         post(content, id: "done-\(session.id)")
+    }
+
+    func withdrawDone(sessionID: String) {
+        guard deliveredDone.remove(sessionID) != nil else { return }
+        let center = UNUserNotificationCenter.current()
+        let identifiers = ["done-\(sessionID)"]
+        center.removePendingNotificationRequests(withIdentifiers: identifiers)
+        center.removeDeliveredNotifications(withIdentifiers: identifiers)
+    }
+
+    func syncDone(_ inbox: Inbox) {
+        let stale = deliveredDone.filter { id in
+            guard let session = inbox.sessions[id] else { return true }
+            return inbox.state(of: session) != .doneUnread
+        }
+        guard !stale.isEmpty else { return }
+        deliveredDone.subtract(stale)
+        let identifiers = stale.map { "done-\($0)" }
+        let center = UNUserNotificationCenter.current()
+        center.removePendingNotificationRequests(withIdentifiers: identifiers)
+        center.removeDeliveredNotifications(withIdentifiers: identifiers)
     }
 
     func withdraw(card id: UUID) {

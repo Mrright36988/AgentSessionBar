@@ -13,7 +13,7 @@ public struct HostIndex: Sendable {
         let project: String?
     }
 
-    private var active: [Key: (host: AgentHost, owner: String?, title: String?, pendingReply: PendingReplyInfo?)] = [:]
+    private var active: [Key: (host: AgentHost, owner: String?, title: String?, pendingReply: PendingReplyInfo?, readAt: Date?)] = [:]
     private var inactive: Set<Key> = []
     private var orcaHomes: [String: (chatID: String, hasBotContext: Bool)] = [:]
     private var orcaBotNames: [String: String]?
@@ -61,11 +61,18 @@ public struct HostIndex: Sendable {
         return owner.pendingReply
     }
 
+    public func readAt(for tool: Tool, id: String, host: AgentHost) -> Date? {
+        guard let owner = active[Key(tool: tool, id: id)], owner.host == host, host != .unknown else { return nil }
+        return owner.readAt
+    }
+
     private mutating func loadT3(_ db: ReadOnlySQLite) {
         // T3 also has subagent threads without the delegated-task prefix.
         var lineage = ""
+        var visited = "NULL"
         db.query("SELECT 1 FROM pragma_table_info('orchestration_v2_projection_threads') WHERE name = 'payload_json'") { _ in
             lineage = "OR CASE WHEN json_valid(t.payload_json) THEN json_extract(t.payload_json, '$.lineage.relationshipToParent') END IS 'subagent'"
+            visited = "json_extract(CASE WHEN json_valid(t.payload_json) THEN t.payload_json END, '$.lastVisitedAt')"
         }
         let withdrawn = """
             t.thread_id GLOB 'thread:delegated-task:*' \(lineage)
@@ -74,12 +81,17 @@ public struct HostIndex: Sendable {
         db.query("""
             SELECT p.driver, json_extract(p.payload_json, '$.nativeThreadRef.nativeId'), t.title, \(withdrawn)
                    OR (nullif(t.active_provider_thread_id, '') IS NOT NULL AND t.active_provider_thread_id <> p.provider_thread_id),
-                   t.thread_id
+                   t.thread_id, \(visited)
             FROM orchestration_v2_projection_provider_threads p
             JOIN orchestration_v2_projection_threads t ON t.thread_id = p.thread_id
             WHERE json_valid(p.payload_json)
-            """) { record($0, host: .t3) }
+            """) { record($0, host: .t3, readAt: $0.text(5).flatMap(Self.parseT3Date)) }
         loadT3Replies(db, withdrawn: withdrawn)
+    }
+
+    private static func parseT3Date(_ stamp: String) -> Date? {
+        (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(stamp))
+            ?? (try? Date.ISO8601FormatStyle().parse(stamp))
     }
 
     private mutating func loadT3Replies(_ db: ReadOnlySQLite, withdrawn: String) {
@@ -109,8 +121,7 @@ public struct HostIndex: Sendable {
             """) { row in
             guard let key = nativeKey(row), active[key]?.host == .t3, active[key]?.owner == row.text(5),
                   let id = row.text(2), !id.isEmpty, let stamp = row.text(3),
-                  let at = (try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(stamp))
-                    ?? (try? Date.ISO8601FormatStyle().parse(stamp)) else { return }
+                  let at = Self.parseT3Date(stamp) else { return }
             if let first = active[key]?.pendingReply, (first.createdAt, first.id) <= (at, id) { return }
             let text = row.text(4)?.split(whereSeparator: \.isWhitespace).joined(separator: " ")
             active[key]?.pendingReply = PendingReplyInfo(id: id, question: text?.isEmpty == false ? text : nil, createdAt: at)
@@ -130,6 +141,7 @@ public struct HostIndex: Sendable {
             bots[chat] = row.text(1)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         }
         if loaded == true { orcaBotNames = bots }
+        let readTimes = loadOrcaReadTimes(profile)
 
         // A resume can append another link for the same native ID. Prefer the proven lease, then the last link.
         db.query("""
@@ -156,11 +168,42 @@ public struct HostIndex: Sendable {
                    CAST(session AS TEXT), chat, botContext
             FROM matched WHERE typeof(handleID) = 'text' AND handleID <> ''
             """) { row in
-            record(row, host: .orca)
-            if row.text(2) == "Home", let owner = row.text(4), let chat = row.text(5) {
+            let chat = row.text(5)
+            record(row, host: .orca, readAt: chat.flatMap { readTimes[$0] })
+            if row.text(2) == "Home", let owner = row.text(4), let chat {
                 orcaHomes[owner] = (chat, row.integer(6) == 1)
             }
         }
+    }
+
+    private func loadOrcaReadTimes(_ profile: ReadOnlySQLite?) -> [String: Date] {
+        let prefix = "structured-agent-session-"
+        var latest: [String: Int] = [:]
+        var manuallyUnread: Set<String> = []
+        let loaded = profile?.query("""
+            WITH panes AS (
+                SELECT j.key AS pane,
+                       max(CASE WHEN m.key <> 'manuallyUnreadTurnsByPaneKey' THEN j.value END) AS ack,
+                       max(CASE WHEN m.key = 'manuallyUnreadTurnsByPaneKey' THEN j.value END) AS unread
+                FROM profile_state_documents d, json_each(CASE WHEN json_valid(d.payload) THEN d.payload END) m,
+                     json_each(CASE WHEN m.type = 'object' THEN m.value END) j
+                WHERE d.domain = 'ui' AND m.key IN ('acknowledgedAgentsByPaneKey', 'activityClearedAtByPaneKey', 'manuallyUnreadTurnsByPaneKey')
+                  AND j.type IN ('integer', 'real') AND j.value > 0
+                GROUP BY j.key
+            )
+            SELECT pane, CAST(ack AS INTEGER), unread > coalesce(ack, 0) FROM panes
+            """) { row in
+            guard let key = row.text(0), key.hasPrefix(prefix), let separator = key.lastIndex(of: ":"),
+                  separator != key.index(before: key.endIndex) else { return }
+            let chat = String(key[..<separator].dropFirst(prefix.count))
+            guard !chat.isEmpty else { return }
+            if row.integer(2) == 1 { manuallyUnread.insert(chat) }
+            else if let ack = row.integer(1) { latest[chat] = max(latest[chat, default: 0], ack) }
+        }
+        guard loaded == true else { return [:] }
+        // One manually unread pane vetoes the whole chat, regardless of its other panes' timestamps.
+        for chat in manuallyUnread { latest[chat] = nil }
+        return latest.mapValues { Date(timeIntervalSince1970: Double($0) / 1000) }
     }
 
     private func nativeKey(_ row: ReadOnlySQLite.Row) -> Key? {
@@ -168,16 +211,17 @@ public struct HostIndex: Sendable {
         return Key(tool: driver == "claudeAgent" ? .claude : Tool(rawValue: driver), id: id)
     }
 
-    private mutating func record(_ row: ReadOnlySQLite.Row, host: AgentHost) {
+    private mutating func record(_ row: ReadOnlySQLite.Row, host: AgentHost, readAt: Date?) {
         guard let key = nativeKey(row), let owner = row.text(4) else { return }
         if row.integer(3) == 1 {
             inactive.insert(key)
         } else if let previous = active[key], previous.host != host || previous.owner != owner {
             // Different live threads can claim the same handle even inside one app.
-            active[key] = (.unknown, nil, nil, nil)
+            active[key] = (.unknown, nil, nil, nil, nil)
         } else {
             let title = row.text(2)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            active[key] = (host, owner, title?.isEmpty == false ? title : active[key]?.title, nil)
+            let latestRead = [active[key]?.readAt, readAt].compactMap { $0 }.max()
+            active[key] = (host, owner, title?.isEmpty == false ? title : active[key]?.title, active[key]?.pendingReply, latestRead)
         }
     }
 }

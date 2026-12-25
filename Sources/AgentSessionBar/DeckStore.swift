@@ -98,6 +98,7 @@ final class DeckStore: ObservableObject {
         for session in change.completed where session.pendingReply == nil {
             Notifier.shared.sessionDone(session, canQueue: canQueue(session))
         }
+        Notifier.shared.syncDone(inbox)
     }
 
     /// Shows `message` until `seconds` pass or another message replaces it. A jump that worked gets a short
@@ -188,6 +189,7 @@ final class DeckStore: ObservableObject {
     func markRead(_ sessionId: String) {
         guard let session = inbox.sessions[sessionId], inbox.state(of: session) == .doneUnread else { return }
         inbox.markRead(sessionId)
+        Notifier.shared.withdrawDone(sessionID: sessionId)
         show("已标为已读", for: 12, undoReading: session)
     }
 
